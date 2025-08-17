@@ -1,0 +1,432 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no" />
+  <title>HandBiLat · Precisión</title>
+  <style>
+    html, body { margin:0; padding:0; height:100%; background:#0b0f14; color:#e6edf3; font-family:-apple-system,system-ui,Roboto,'Segoe UI',Ubuntu,Cantarell,Arial; }
+    #app { position:relative; display:grid; grid-template-rows:auto auto 1fr; height:100%; }
+    header { padding:10px 12px; background:rgba(255,255,255,.05); display:flex; align-items:center; gap:10px; flex-wrap:wrap; }
+    .brand { display:flex; align-items:center; gap:10px; }
+    .logo { width:28px; height:28px; border-radius:6px; }
+    .name { font-weight:700; font-size:16px; letter-spacing:.3px; }
+    .controls { padding:10px 12px; display:flex; gap:8px; flex-wrap:wrap; align-items:center; background:rgba(255,255,255,.03); }
+    .hud { padding:8px 12px; display:flex; gap:8px; flex-wrap:wrap; align-items:center; }
+    .pill { background:#0f1722; border:1px solid #223043; border-radius:999px; padding:6px 10px; font-size:12px; }
+    button, input { -webkit-tap-highlight-color: transparent; background:#111822; color:#e6edf3; border:1px solid #223043; border-radius:10px; padding:8px 12px; font-size:14px; }
+    input[type="number"]{ width:84px; }
+    #stage{ position:relative; overflow:hidden; }
+    #canvas{ position:absolute; inset:0; touch-action:none; z-index:1; }
+    /* Video siempre en DOM: ocultamos con visibility para iOS */
+    #video{ position:absolute; right:8px; bottom:8px; width:160px; height:120px; border-radius:10px; border:1px solid #223043; object-fit:cover; transform:scaleX(-1); z-index:3; background:#000; visibility:hidden; }
+    #cooldownOverlay{ position:absolute; inset:0; display:none; place-items:center; background:radial-gradient(800px 600px at 50% 50%, rgba(15,23,34,.6), rgba(7,10,15,.8)); z-index:10; font-size:56px; font-weight:700; }
+    #toast{ position:absolute; top:10px; right:12px; background:#0f1722; border:1px solid #223043; border-radius:10px; padding:8px 10px; font-size:14px; display:none; z-index:11; }
+    #overlay{ position:absolute; inset:0; display:grid; place-items:center; background:radial-gradient(800px 600px at 50% 50%, rgba(15,23,34,.88), rgba(7,10,15,.95)); z-index:12; }
+    .card{ width:min(92vw, 600px); background:#0f1722; border:1px solid #223043; border-radius:14px; padding:16px; }
+    .legend{ display:grid; grid-template-columns:1fr 1fr; gap:10px 14px; font-size:16px; color:#c9d7e3; }
+    .dot{ width:12px; height:12px; display:inline-block; border-radius:999px; margin-right:8px; border:1px solid rgba(255,255,255,.7); vertical-align:middle; }
+    #err{ position:absolute; left:12px; bottom:12px; background:#7f1d1d; color:#fff; border:1px solid #ef4444; border-radius:10px; padding:6px 10px; display:none; z-index:12; font-size:12px; }
+  </style>
+</head>
+<body>
+  <div id="app">
+    <header>
+      <div class="brand">
+        <img class="logo" src="handbilat_logo.png" alt="H" onerror="this.style.display='none'">
+        <div class="name">HandBiLat</div>
+      </div>
+      <div style="flex:1"></div>
+      <button id="startBtn">Iniciar</button>
+      <button id="stopBtn" disabled>Detener</button>
+      <button id="resetBtn">Reiniciar</button>
+      <button id="toggleVideo">Video</button>
+      <button id="precisionBtn">Precisión</button>
+    </header>
+
+    <div class="controls">
+      <label>Minutos <input type="number" id="minutesInput" min="1" max="60" value="5"></label>
+      <label>Meta <input type="number" id="targetInput" min="1" max="200" value="20"></label>
+    </div>
+
+    <div class="hud">
+      <span class="pill">Tiempo: <b id="elapsed">00:00</b> (<span id="remaining">-05:00</span>)</span>
+      <span class="pill">Encuentros: <b id="score">0</b> / <span id="targetText">20</span></span>
+      <span class="pill">Puntaje: <b id="totalPoints">0</b></span>
+    </div>
+
+    <div id="stage">
+      <canvas id="canvas"></canvas>
+      <video id="video" playsinline autoplay muted></video>
+      <div id="overlay">
+        <div class="card">
+          <div class="legend">
+            <div><span class="dot" style="background:#4ade80"></span>Índice levantado → Verde</div>
+            <div><span class="dot" style="background:#ef4444"></span>Índice + medio → Rojo</div>
+            <div><span class="dot" style="background:#60a5fa"></span>Pulgar arriba → Azul</div>
+            <div><span class="dot" style="background:#facc15"></span>Mano abierta → Amarillo</div>
+          </div>
+        </div>
+      </div>
+      <div id="cooldownOverlay">3</div>
+      <div id="toast">+0</div>
+      <div id="err"></div>
+    </div>
+  </div>
+
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils/drawing_utils.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js"></script>
+
+  <script>
+    const videoEl = document.getElementById('video');
+    const canvas = document.getElementById('canvas');
+    const ctx = canvas.getContext('2d');
+    const overlay = document.getElementById('overlay');
+    const errBox = document.getElementById('err');
+    const cooldownOverlay = document.getElementById('cooldownOverlay');
+    const toast = document.getElementById('toast');
+
+    const startBtn = document.getElementById('startBtn');
+    const stopBtn  = document.getElementById('stopBtn');
+    const resetBtn = document.getElementById('resetBtn');
+    const toggleVideoBtn = document.getElementById('toggleVideo');
+    const precisionBtn = document.getElementById('precisionBtn');
+
+    const minutesInput = document.getElementById('minutesInput');
+    const targetInput  = document.getElementById('targetInput');
+    const targetText   = document.getElementById('targetText');
+    const elapsedEl    = document.getElementById('elapsed');
+    const remainingEl  = document.getElementById('remaining');
+    const scoreEl      = document.getElementById('score');
+    const totalPtsEl   = document.getElementById('totalPoints');
+
+    let showVideo = false;
+    let running = false;
+    let precisionModeOn = false;
+    let level = 1, meetThresholdPx = 80;
+    let score = 0, totalPoints = 0;
+    let inCooldown = false, canScore = true;
+    let cooldownUntil = 0;
+
+    const cursorI = { x: 0.25, y: 0.5, color: '#4ade80' };
+    const cursorD = { x: 0.75, y: 0.5, color: '#60a5fa' };
+
+    const levelConfigs = {
+      1: { startI: 0.25, startD: 0.75, threshold: 80 },
+      2: { startI: 0.20, startD: 0.80, threshold: 72 },
+      3: { startI: 0.15, startD: 0.85, threshold: 65 },
+      4: { startI: 0.10, startD: 0.90, threshold: 58 },
+      5: { startI: 0.08, startD: 0.92, threshold: 52 },
+    };
+
+    let target = { x: 0.5, y: 0.5 };
+    const rings = [0.04, 0.09, 0.15];
+    const ringPoints = [100, 70, 40];
+
+    let sessionStart = 0, lastMeetTime = 0;
+    let remainingMs = 0, timerId = null;
+    const rows = []; // no CSV, pero mantenemos por si quieres reactivarlo luego
+
+    function resize() {
+      const headerH = document.querySelector('header').offsetHeight;
+      const controlsH = document.querySelector('.controls').offsetHeight;
+      const hudH = document.querySelector('.hud').offsetHeight;
+      const totalTop = headerH + controlsH + hudH;
+      canvas.width = window.innerWidth;
+      canvas.height = window.innerHeight - totalTop;
+      videoEl.width = Math.min(320, Math.round(window.innerWidth * 0.43));
+      videoEl.height = Math.round(videoEl.width * 3/4);
+    }
+    window.addEventListener('resize', resize); resize();
+
+    toggleVideoBtn.addEventListener('click', () => {
+      showVideo = !showVideo;
+      videoEl.style.visibility = showVideo ? 'visible' : 'hidden';
+    });
+    precisionBtn.addEventListener('click', () => {
+      precisionModeOn = !precisionModeOn;
+      precisionBtn.textContent = precisionModeOn ? 'Precisión ✓' : 'Precisión';
+    });
+
+    startBtn.addEventListener('click', startSession);
+    stopBtn.addEventListener('click', stopSession);
+    resetBtn.addEventListener('click', resetSession);
+
+    function pad2(n){ return String(n).padStart(2,'0'); }
+    function mmss(ms){ const s = Math.max(0, Math.round(ms/1000)); const mm = Math.floor(s/60), ss = s%60; return pad2(mm)+':'+pad2(ss); }
+
+    function startTimer() {
+      const minutes = Math.max(1, Math.min(60, Number(minutesInput.value)||5));
+      remainingMs = minutes * 60 * 1000;
+      sessionStart = performance.now();
+      lastMeetTime = sessionStart;
+      targetText.textContent = Number(targetInput.value)||0;
+      updateTimeUI();
+      if (timerId) clearInterval(timerId);
+      timerId = setInterval(() => {
+        remainingMs -= 1000;
+        if (remainingMs <= 0) { remainingMs = 0; updateTimeUI(); stopSession(); return; }
+        updateTimeUI();
+        if (inCooldown) {
+          const remain = Math.max(0, cooldownUntil - performance.now());
+          cooldownOverlay.textContent = Math.ceil(remain / 1000);
+        }
+      }, 1000);
+    }
+    function stopTimer(){ if (timerId){ clearInterval(timerId); timerId=null; } }
+    function updateTimeUI(){
+      const elapsed = Math.max(0, performance.now() - sessionStart);
+      elapsedEl.textContent = mmss(elapsed);
+      remainingEl.textContent = '-' + mmss(remainingMs);
+    }
+
+    async function startSession() {
+      if (running) return;
+      overlay.style.display = 'none';
+      running = true;
+      score = 0; totalPoints = 0;
+      rows.length = 0;
+      stopBtn.disabled = false;
+      inCooldown = false; canScore = true;
+      startTimer();
+      initHands();
+    }
+
+    function stopSession(){
+      running = false;
+      stopBtn.disabled = true;
+      stopTimer();
+      inCooldown = false;
+      cooldownOverlay.style.display = 'none';
+    }
+
+    function resetSession(){
+      stopSession();
+      setLevel(1);
+      score = 0; totalPoints = 0;
+      scoreEl.textContent = '0'; totalPtsEl.textContent = '0';
+      overlay.style.display = 'grid';
+      drawStage();
+    }
+
+    function setLevel(lvl){
+      level = lvl;
+      const cfg = levelConfigs[level];
+      cursorI.x = cfg.startI; cursorI.y = 0.5;
+      cursorD.x = cfg.startD; cursorD.y = 0.5;
+      meetThresholdPx = cfg.threshold;
+    }
+
+    // ---- MediaPipe Hands + Camera ----
+    let hands, camera;
+    function initHands(){
+      errBox.style.display='none';
+      hands = new Hands({ locateFile: (f) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${f}` });
+      hands.setOptions({
+        selfieMode: true,
+        maxNumHands: 2,
+        modelComplexity: 0,
+        minDetectionConfidence: 0.5,
+        minTrackingConfidence: 0.5,
+      });
+      hands.onResults(onResults);
+      camera = new Camera(videoEl, {
+        onFrame: async () => {
+          try{
+            await hands.send({ image: videoEl });
+          }catch(e){ /* ignore */ }
+          // Siempre dibujamos aunque no haya manos detectadas
+          drawStage();
+          if (inCooldown){
+            const remain = Math.max(0, cooldownUntil - performance.now());
+            cooldownOverlay.textContent = Math.ceil(remain / 1000);
+            if (performance.now() >= cooldownUntil){
+              inCooldown = false; canScore = true;
+              cooldownOverlay.style.display = 'none';
+            }
+          }
+          // Asegurar reproducción en iOS
+          try { videoEl.muted = true; videoEl.setAttribute('playsinline',''); await videoEl.play(); } catch(e) {}
+        },
+        width: 640, height: 480
+      });
+      camera.start().catch(e => {
+        errBox.textContent = 'Cámara no disponible. Verifica permisos y HTTPS.';
+        errBox.style.display = 'block';
+      });
+    }
+
+    function handedLabel(h){
+      if (!h) return 'Unknown';
+      if (typeof h.label === 'string') return h.label;
+      if (Array.isArray(h.classification) && h.classification[0]?.label) return h.classification[0].label;
+      return 'Unknown';
+    }
+
+    let lastI = { x: cursorI.x, y: cursorI.y }, lastD = { x: cursorD.x, y: cursorD.y };
+
+    function onResults(results){
+      if (!running) return;
+
+      if (!inCooldown && results.multiHandLandmarks && results.multiHandLandmarks.length){
+        const handsArr = [];
+        for (let i=0; i<results.multiHandLandmarks.length; i++){
+          const lm = results.multiHandLandmarks[i];
+          const tip = lm[8];
+          const x = tip.x; const y = tip.y; // selfieMode => coords naturales
+          const label = results.multiHandedness ? handedLabel(results.multiHandedness[i]) : 'Unknown';
+          const gesture = getGestureFromLandmarks(lm);
+          const color = colorForGesture(gesture);
+          handsArr.push({ x, y, label, color });
+        }
+        let gotI=false, gotD=false;
+        for (const h of handsArr){
+          if (h.label === 'Left'){ cursorI.x=h.x; cursorI.y=h.y; cursorI.color=h.color; gotI=true; }
+          else if (h.label === 'Right'){ cursorD.x=h.x; cursorD.y=h.y; cursorD.color=h.color; gotD=true; }
+        }
+        if (!gotI || !gotD){
+          const sorted = handsArr.slice().sort((a,b)=>a.x-b.x);
+          if (!gotI && sorted[0]){ cursorI.x=sorted[0].x; cursorI.y=sorted[0].y; cursorI.color=sorted[0].color; gotI=true; }
+          if (!gotD && sorted[1]){ cursorD.x=sorted[1].x; cursorD.y=sorted[1].y; cursorD.color=sorted[1].color; gotD=true; }
+          if (!gotI && !gotD && sorted[0]){
+            const h = sorted[0];
+            const dI = Math.hypot(h.x - lastI.x, h.y - lastI.y);
+            const dD = Math.hypot(h.x - lastD.x, h.y - lastD.y);
+            if (dI <= dD){ cursorI.x=h.x; cursorI.y=h.y; cursorI.color=h.color; }
+            else { cursorD.x=h.x; cursorD.y=h.y; cursorD.color=h.color; }
+          }
+        }
+        lastI = { x: cursorI.x, y: cursorI.y };
+        lastD = { x: cursorD.x, y: cursorD.y };
+      } else if (inCooldown){
+        const cfg = levelConfigs[level];
+        cursorI.x = cfg.startI; cursorI.y = 0.5;
+        cursorD.x = cfg.startD; cursorD.y = 0.5;
+      }
+
+      advanceIfMeeting();
+    }
+
+    // ---- Gestos → color ----
+    function fingerExtended(lmTip, lmPip, lmMcp){ return (lmTip.y < lmPip.y) && (lmPip.y < lmMcp.y); }
+    function thumbExtended(lm){ return (lm[4].y < lm[3].y) && (lm[3].y < lm[2].y); }
+    function getGestureFromLandmarks(lm){
+      const idx = fingerExtended(lm[8], lm[6], lm[5]);
+      const mid = fingerExtended(lm[12], lm[10], lm[9]);
+      const rng = fingerExtended(lm[16], lm[14], lm[13]);
+      const pnk = fingerExtended(lm[20], lm[18], lm[17]);
+      const thb = thumbExtended(lm);
+      const upCount = (idx?1:0)+(mid?1:0)+(rng?1:0)+(pnk?1:0)+(thb?1:0);
+      if (idx && !mid && !rng && !pnk) return 'Pointing_Up';
+      if (idx && mid && !rng && !pnk) return 'Victory';
+      if (thb && !idx && !mid && !rng && !pnk) return 'Thumb_Up';
+      if (idx && mid && rng && pnk) return 'Open_Palm';
+      if (upCount >= 4) return 'Open_Palm';
+      if (idx && !mid) return 'Pointing_Up';
+      if (idx && mid) return 'Victory';
+      if (thb) return 'Thumb_Up';
+      return 'Unknown';
+    }
+    function colorForGesture(g){
+      switch (g){
+        case 'Pointing_Up': return '#4ade80';
+        case 'Victory':     return '#ef4444';
+        case 'Thumb_Up':    return '#60a5fa';
+        case 'Open_Palm':   return '#facc15';
+        default:            return '#a3a3a3';
+      }
+    }
+
+    function drawStage(){
+      ctx.clearRect(0,0,canvas.width,canvas.height);
+      const iw = canvas.width, ih = canvas.height, s = Math.min(iw, ih);
+      const grid=36;
+      ctx.save(); ctx.globalAlpha=.09; ctx.strokeStyle='#8aa4bf';
+      for(let x=(iw%grid); x<iw; x+=grid){ ctx.beginPath(); ctx.moveTo(x,0); ctx.lineTo(x,ih); ctx.stroke(); }
+      for(let y=(ih%grid); y<ih; y+=grid){ ctx.beginPath(); ctx.moveTo(0,y); ctx.lineTo(iw,y); ctx.stroke(); }
+      ctx.restore();
+
+      // diana
+      if (precisionModeOn){
+        const tx = target.x*iw, ty = target.y*ih;
+        ctx.save();
+        ctx.globalAlpha=.12; ctx.fillStyle='#22d3ee'; ctx.beginPath(); ctx.arc(tx,ty,rings[2]*s,0,Math.PI*2); ctx.fill();
+        ctx.globalAlpha=.18; ctx.fillStyle='#eab308'; ctx.beginPath(); ctx.arc(tx,ty,rings[1]*s,0,Math.PI*2); ctx.fill();
+        ctx.globalAlpha=.25; ctx.fillStyle='#10b981'; ctx.beginPath(); ctx.arc(tx,ty,rings[0]*s,0,Math.PI*2); ctx.fill();
+        ctx.restore();
+      }
+
+      const ix = cursorI.x*iw, iy = cursorI.y*ih;
+      const dx = cursorD.x*iw, dy = cursorD.y*ih;
+
+      ctx.save();
+      const grad = ctx.createLinearGradient(ix,iy,dx,dy);
+      grad.addColorStop(0,cursorI.color); grad.addColorStop(1,cursorD.color);
+      ctx.strokeStyle = grad; ctx.lineWidth = 4;
+      ctx.beginPath(); ctx.moveTo(ix,iy); ctx.lineTo(dx,dy); ctx.stroke();
+      ctx.restore();
+
+      drawDot(ix,iy,cursorI.color,'I');
+      drawDot(dx,dy,cursorD.color,'D');
+
+      const cx=(ix+dx)/2, cy=(iy+dy)/2;
+      ctx.save(); ctx.globalAlpha=.08; ctx.strokeStyle='#c7d2fe';
+      ctx.beginPath(); ctx.arc(cx,cy,meetThresholdPx,0,Math.PI*2); ctx.stroke(); ctx.restore();
+    }
+
+    function drawDot(x,y,color,label){
+      ctx.save();
+      ctx.shadowColor=color; ctx.shadowBlur=16; ctx.fillStyle=color;
+      ctx.beginPath(); ctx.arc(x,y,16,0,Math.PI*2); ctx.fill();
+      ctx.shadowBlur=0; ctx.fillStyle='rgba(0,0,0,.85)'; ctx.font='12px ui-monospace';
+      ctx.fillText(label, x-4, y+4); ctx.restore();
+    }
+
+    function showToast(text){ toast.textContent=text; toast.style.display='block'; clearTimeout(showToast._t); showToast._t=setTimeout(()=>toast.style.display='none',1000); }
+    function randomTarget(){ const m=.1; target.x=m+Math.random()*(1-2*m); target.y=m+Math.random()*(1-2*m); }
+
+    function advanceIfMeeting(){
+      if (!running || inCooldown || !canScore) return;
+      const iw=canvas.width, ih=canvas.height, s=Math.min(iw,ih);
+      const ix=cursorI.x*iw, iy=cursorI.y*ih;
+      const dx=cursorD.x*iw, dy=cursorD.y*ih;
+      const midx=(ix+dx)/2, midy=(iy+dy)/2;
+      const dist=Math.hypot(ix-dx, iy-dy);
+
+      if (dist < meetThresholdPx){
+        let gained=10;
+        if (precisionModeOn){
+          const tx = target.x*iw, ty = target.y*ih;
+          const d = Math.hypot(midx-tx, midy-ty);
+          if (d <= rings[0]*s) gained=100;
+          else if (d <= rings[1]*s) gained=70;
+          else if (d <= rings[2]*s) gained=40;
+          else gained=10;
+        }
+        totalPoints += gained; score += 1;
+        scoreEl.textContent=String(score); totalPtsEl.textContent=String(totalPoints);
+        showToast('+'+gained);
+
+        const now = performance.now();
+        lastMeetTime = now;
+
+        if (score % 3 === 0 && level < 5) setLevel(level + 1);
+        else meetThresholdPx = Math.max(40, meetThresholdPx - 2);
+
+        inCooldown = true; canScore=false;
+        cooldownUntil = performance.now() + 3000;
+        const cfg = levelConfigs[level];
+        cursorI.x = cfg.startI; cursorI.y = 0.5;
+        cursorD.x = cfg.startD; cursorD.y = 0.5;
+        cooldownOverlay.style.display='grid';
+
+        if (precisionModeOn) randomTarget();
+
+        const meta = Number(targetInput.value)||0;
+        if (meta>0 && score>=meta){ stopSession(); return; }
+      }
+    }
+  </script>
+</body>
+</html>
